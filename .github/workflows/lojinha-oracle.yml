@@ -1,0 +1,117 @@
+name: Lojinha - CI e deploy Oracle
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'deploy/oracle/**'
+      - '.github/workflows/lojinha-oracle.yml'
+      - 'Lojinha.sln'
+      - '.dockerignore'
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'deploy/oracle/**'
+      - '.github/workflows/lojinha-oracle.yml'
+      - 'Lojinha.sln'
+      - '.dockerignore'
+  workflow_dispatch:
+    inputs:
+      publicar:
+        description: 'Publicar em producao (somente main)'
+        type: boolean
+        default: false
+      arquitetura:
+        description: 'Arquitetura Docker da VM Oracle'
+        type: choice
+        options: [amd64, arm64]
+        default: amd64
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet test tests/Lojinha.Api.Tests/Lojinha.Api.Tests.csproj --configuration Release
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src/lojinha-web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: src/lojinha-web/package-lock.json
+      - run: npm ci
+      - run: npm run build
+        env:
+          VITE_API_URL: https://api.alojinhasemnome.com.br
+  production:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publicar
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: production
+    concurrency:
+      group: lojinha-production
+      cancel-in-progress: false
+    env:
+      ARCH: ${{ inputs.arquitetura }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Gerar imagens versionadas
+        run: |
+          set -euo pipefail
+          case "$ARCH" in amd64|arm64) ;; *) exit 1 ;; esac
+          docker buildx build --platform "linux/$ARCH" --load -f src/Lojinha.Api/Dockerfile -t "lojinha-api-oracle:$GITHUB_SHA" .
+          docker buildx build --platform "linux/$ARCH" --load -f src/lojinha-web/Dockerfile --build-arg VITE_API_URL=https://api.alojinhasemnome.com.br -t "lojinha-web-oracle:$GITHUB_SHA" .
+      - name: Transferir imagens e atualizar Oracle
+        shell: bash
+        env:
+          HOST: ${{ vars.ORACLE_SSH_HOST }}
+          REMOTE_USER: ${{ vars.ORACLE_SSH_USER }}
+          PORT: ${{ vars.ORACLE_SSH_PORT || '22' }}
+          SSH_KEY: ${{ secrets.ORACLE_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.ORACLE_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          [[ "$HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          [[ "$REMOTE_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
+          [[ "$PORT" =~ ^[0-9]{1,5}$ ]]
+          [[ -n "$SSH_KEY" && -n "$KNOWN_HOSTS" ]]
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          unset SSH_KEY KNOWN_HOSTS
+          ssh_cmd=(ssh -i "$ssh_dir/key" -p "$PORT" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_dir/known_hosts" -o ConnectTimeout=15 "$REMOTE_USER@$HOST")
+          actual=$("${ssh_cmd[@]}" 'docker info --format "{{.Architecture}}"')
+          case "$actual" in x86_64|amd64) actual=amd64 ;; aarch64|arm64) actual=arm64 ;; esac
+          [[ "$actual" == "$ARCH" ]] || { echo "Arquitetura divergente: $actual"; exit 1; }
+          docker save "lojinha-api-oracle:$GITHUB_SHA" "lojinha-web-oracle:$GITHUB_SHA" | gzip -1 | "${ssh_cmd[@]}" 'gzip -dc | docker load'
+          "${ssh_cmd[@]}" "bash -s -- '$GITHUB_SHA'" < deploy/oracle/deploy-release.sh
+      - name: Validar URLs publicas
+        run: |
+          curl --fail --silent --show-error --retry 5 --retry-delay 5 --max-time 15 https://api.alojinhasemnome.com.br/health
+          curl --fail --silent --show-error --retry 5 --retry-delay 5 --max-time 15 -o /dev/null https://app.alojinhasemnome.com.br/
