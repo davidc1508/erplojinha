@@ -1,0 +1,64 @@
+name: Lojinha - validar SSH Oracle
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/lojinha-ssh-check.yml'
+permissions: {}
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validar acesso SSH sem deploy
+        shell: bash
+        env:
+          HOST: ${{ vars.ORACLE_SSH_HOST || secrets.ORACLE_SSH_HOST }}
+          REMOTE_USER: ${{ vars.ORACLE_SSH_USER || secrets.ORACLE_SSH_USER }}
+          PORT: ${{ vars.ORACLE_SSH_PORT || secrets.ORACLE_SSH_PORT || '22' }}
+          SSH_KEY: ${{ secrets.ORACLE_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.ORACLE_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for pair in HOST:ORACLE_SSH_HOST REMOTE_USER:ORACLE_SSH_USER SSH_KEY:ORACLE_SSH_KEY KNOWN_HOSTS:ORACLE_KNOWN_HOSTS; do
+            var=${pair%%:*}
+            name=${pair#*:}
+            if [[ -z "${!var}" ]]; then
+              echo "::error::Configuracao ausente: $name"
+              missing=1
+            fi
+          done
+          [[ "$missing" == 0 ]] || exit 1
+          [[ "$HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          [[ "$REMOTE_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
+          [[ "$PORT" =~ ^[0-9]{1,5}$ ]]
+          echo "::add-mask::$HOST"
+          echo "::add-mask::$REMOTE_USER"
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          unset SSH_KEY KNOWN_HOSTS
+          ssh-keygen -y -P '' -f "$ssh_dir/key" >/dev/null
+          ssh -T -i "$ssh_dir/key" -p "$PORT" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_dir/known_hosts" -o ConnectTimeout=15 "$REMOTE_USER@$HOST" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          echo 'SSH autenticado.'
+          docker info --format 'Arquitetura do Docker: {{.Architecture}}'
+          docker compose version --short
+          command -v python3 >/dev/null
+          command -v flock >/dev/null
+          command -v gzip >/dev/null
+          for container in lojinha-api lojinha-web lojinha-postgres lojinha-redis; do
+            [[ "$(docker inspect -f '{{.State.Running}}' "$container")" == true ]]
+            echo "$container: em execucao"
+          done
+          compose=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' lojinha-api)
+          [[ "$compose" = /* && "$compose" != *,* && -f "$compose" && -r "$compose" && -w "$compose" ]]
+          [[ -w "$(dirname "$compose")" && -w "$HOME" ]]
+          echo 'Compose e permissoes basicas validados. Nenhum deploy executado.'
+          REMOTE
